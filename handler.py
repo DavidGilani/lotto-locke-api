@@ -2,9 +2,13 @@ import json
 import os
 import random
 import re
+import time
+import hmac
+import hashlib
+import secrets
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 from supabase import create_client, ClientOptions
 
@@ -68,7 +72,7 @@ def create_trainer(body):
         share_code = str(random.randint(100000, 999999))
         db().table("trainers").insert({
             "trainer": name,
-            "pin": pin,
+            "pin": hash_pin(pin),
             "version": game_version,
             "display_name": display_name,
             "game_mode": mode,
@@ -76,7 +80,8 @@ def create_trainer(body):
         }).execute()
 
         return ok({"success": True, "trainerName": name, "displayName": display_name,
-                   "version": game_version, "gameMode": mode, "shareCode": share_code})
+                   "version": game_version, "gameMode": mode, "shareCode": share_code,
+                   "token": make_token(name)})
     except Exception as e:
         return err(str(e))
 
@@ -84,21 +89,25 @@ def load_trainer(body):
     try:
         trainer_name = body.get("trainerName", "").strip()
         pin = str(body.get("pin", "")).strip()
+        token = body.get("token", "")
+        name = trainer_name.lower()
 
         if not trainer_name:
             return err("Please enter a trainer name.")
-        if not pin:
+        if not pin and not valid_token(name, token):
             return err("Please enter your PIN.")
-
-        name = trainer_name.lower()
 
         result = db().table("trainers").select("*").eq("trainer", name).execute()
         if not result.data:
             return err(f"Trainer '{trainer_name}' not found. Please start a new adventure.")
 
         row = result.data[0]
-        if pin != "__skip_pin__" and row["pin"] != pin:
-            return err("Incorrect PIN. Please try again.")
+        if not valid_token(name, token):
+            if not check_pin(row.get("pin"), pin):
+                return err("Incorrect PIN. Please try again.")
+            if not (row.get("pin") or "").startswith("sha256$"):
+                # Upgrade a legacy plain-text PIN to a salted hash
+                db().table("trainers").update({"pin": hash_pin(pin)}).eq("trainer", name).execute()
 
         game_version = row.get("version") or "FireRed"
         display_name = row.get("display_name") or trainer_name
@@ -116,7 +125,7 @@ def load_trainer(body):
             for r in journey_data.data
         ]
 
-	# Catches (ordered by id so "My Team" always reflects catch order,
+        # Catches (ordered by id so "My Team" always reflects catch order,
         # regardless of which row was most recently updated by an evolve/trade/faint)
         catches_data = db().table("trainer_catches").select("*").eq("trainer", name).order("id").execute()
         trainer_catches = [
@@ -205,6 +214,7 @@ def load_trainer(body):
             "version": game_version,
             "gameMode": game_mode,
             "shareCode": share_code,
+            "token": make_token(name),
             "journeyResults": trainer_journey,
             "catches": trainer_catches,
             "punishments": trainer_punishments,
@@ -244,6 +254,76 @@ def version_filter(version):
 def game_prefix(version):
     if version in ("HeartGold", "SoulSilver"): return "hgss:"
     return "frlg:"
+
+# ============================================================
+# AUTH HELPERS
+# ============================================================
+# Session tokens let the app re-load a trainer it has already logged in
+# without re-sending the PIN. Signed with a server-only secret.
+_SESSION_SECRET = (os.environ.get("SESSION_SECRET") or SUPABASE_KEY or "dev").encode()
+
+def make_token(name):
+    return hmac.new(_SESSION_SECRET, name.encode(), hashlib.sha256).hexdigest()
+
+def valid_token(name, token):
+    return bool(token) and hmac.compare_digest(str(token), make_token(name))
+
+def hash_pin(pin):
+    salt = secrets.token_hex(8)
+    return f"sha256${salt}${hashlib.sha256((salt + pin).encode()).hexdigest()}"
+
+def check_pin(stored, pin):
+    stored = stored or ""
+    if stored.startswith("sha256$"):
+        _, salt, digest = stored.split("$", 2)
+        return hmac.compare_digest(digest, hashlib.sha256((salt + pin).encode()).hexdigest())
+    return bool(stored) and hmac.compare_digest(stored, pin)  # legacy plain-text PIN
+
+# ============================================================
+# REFERENCE DATA CACHE
+# ============================================================
+# wheels / sections / pokedex / evolutions / punishments only change when
+# edited by hand in Supabase, so keep them in memory for a few minutes.
+_REF_TTL = 600
+_ref_cache = {}
+
+class _Rows:
+    def __init__(self, data):
+        self.data = data
+
+def ref_table(table):
+    hit = _ref_cache.get(table)
+    if hit and time.time() - hit[0] < _REF_TTL:
+        return hit[1]
+    rows = db().table(table).select("*").execute().data
+    rows.sort(key=lambda r: r.get("id") or 0)
+    _ref_cache[table] = (time.time(), rows)
+    return rows
+
+def cached_rows(table, version=None, section=None):
+    rows = ref_table(table)
+    if version:
+        allowed = version_filter(version)
+        rows = [r for r in rows if r.get("version") in allowed]
+    if section is not None:
+        rows = [r for r in rows if r.get("section") == section]
+    return _Rows(rows)
+
+def dex_types():
+    return {r["name"]: (r.get("type1") or "normal").lower() for r in ref_table("pokedex")}
+
+def evo_family_map():
+    """Two-way map: every Pokemon -> the Pokemon it evolves from/into."""
+    evo_map = {}
+    for r in ref_table("evolutions"):
+        base, evolved = r["base"], r["evolved"]
+        evo_map.setdefault(base, [])
+        evo_map.setdefault(evolved, [])
+        if evolved not in evo_map[base]:
+            evo_map[base].append(evolved)
+        if base not in evo_map[evolved]:
+            evo_map[evolved].append(base)
+    return evo_map
 
 # Badge images per boss section (kept in step with BADGE_MAP in the frontend index.html)
 BADGE_MAP = {
@@ -293,7 +373,7 @@ def get_trainer_version(trainer_name):
 def get_section_data(params):
     try:
         version = params.get("version", ["FireRed"])[0]
-        result = db().table("sections").select("*").in_("version", version_filter(version)).order("id").execute()
+        result = cached_rows("sections", version)
         return ok([{
             "shortName": r["short_name"],
             "fullName": r.get("full_name", ""),
@@ -303,80 +383,69 @@ def get_section_data(params):
     except Exception as e:
         return err(str(e))
 
-def get_bonus_wheel_data(params):
-    """Catch-up wheel for sections with no new Pokemon.
-    Returns BonusMandate pool (encounters on this section's routes that first
-    appeared in earlier sections, minus caught/excluded) and CullPool (alive
-    non-mandatory team members, when team size >= 10)."""
-    try:
-        trainer_name = params.get("trainerName", [""])[0].lower()
-        section_name = params.get("sectionName", [""])[0]
-        version      = params.get("version", ["FireRed"])[0]
+def _bonus_wheels(trainer_name, version, only_section=None):
+    """Catch-up wheels for sections with no new Pokemon, keyed by section.
+    BonusMandate pool = Pokemon on earlier sections' wheels not yet caught or
+    excluded. Cull pool = alive, non-mandated team members (only when >= 10).
+    Sections that have their own wheel just get {"hasNormalWheel": True}."""
+    section_order = [r["short_name"] for r in cached_rows("sections", version).data]
+    section_idx = {name: i for i, name in enumerate(section_order)}
+    wheel_rows = cached_rows("wheels", version).data
+    wheel_sections = {r["section"] for r in wheel_rows}
 
-        # If this section has entries in the wheels table it has a normal wheel —
-        # bonus/cull logic does not apply, tell the frontend to use the regular flow.
-        normal_wheel_check = db().table("wheels").select("pokemon").eq("section", section_name).in_("version", version_filter(version)).limit(1).execute()
-        if normal_wheel_check.data:
-            return ok({"hasNormalWheel": True, "sectionName": section_name})
+    targets = [only_section] if only_section else section_order
+    out = {s: {"hasNormalWheel": True, "sectionName": s} for s in targets if s in wheel_sections}
+    need = [s for s in targets if s not in wheel_sections]
+    if not need:
+        return out
 
-        # -- All sections in order for this version
-        sections_result = db().table("sections").select("short_name").in_("version", version_filter(version)).order("id").execute()
-        section_order = [r["short_name"] for r in sections_result.data]
-        try:
-            current_idx = section_order.index(section_name)
-        except ValueError:
-            return ok({"bonusPool": [], "cullPool": [], "noBonus": True})
+    catches = db().table("trainer_catches").select("pokemon,status").eq("trainer", trainer_name).order("id").execute().data
+    spins = db().table("journey_results").select("pokemon,spin_type").eq("trainer", trainer_name).in_("spin_type", ["Exclude", "BonusCull", "Mandate", "BonusMandate"]).execute().data
+    caught = {r["pokemon"] for r in catches}
+    excluded = {r["pokemon"] for r in spins if r["spin_type"] in ("Exclude", "BonusCull")}
+    culled = {r["pokemon"] for r in spins if r["spin_type"] == "BonusCull"}
+    mandated = {r["pokemon"] for r in spins if r["spin_type"] in ("Mandate", "BonusMandate")}
+    dex_map = dex_types()
 
-        # -- What the player has already caught / excluded
-        catches_data = db().table("trainer_catches").select("pokemon,status").eq("trainer", trainer_name).execute()
-        caught_names = set(r["pokemon"] for r in catches_data.data)
-        excluded_result = db().table("journey_results").select("pokemon").eq("trainer", trainer_name).in_("spin_type", ["Exclude", "BonusCull"]).execute()
-        excluded = set(r["pokemon"] for r in excluded_result.data)
+    def item(p):
+        return {"name": p, "image": "", "type": dex_map.get(p, "normal"), "weight": 1}
 
-        # -- All-mandate names (to identify mandatory pokemon for cull exclusion)
-        mandate_result = db().table("journey_results").select("pokemon").eq("trainer", trainer_name).eq("spin_type", "Mandate").execute()
-        mandate_names = set(r["pokemon"] for r in mandate_result.data)
-        # Also include BonusMandate
-        bonus_mandate_result = db().table("journey_results").select("pokemon").eq("trainer", trainer_name).eq("spin_type", "BonusMandate").execute()
-        mandate_names.update(r["pokemon"] for r in bonus_mandate_result.data)
+    non_mandatory_alive = [r["pokemon"] for r in catches
+                           if r.get("status", "") != "fainted" and r["pokemon"] not in mandated and r["pokemon"] not in culled]
+    cull_eligible = len(non_mandatory_alive) >= 10
+    cull_items = [item(p) for p in non_mandatory_alive] if cull_eligible else []
 
-        # -- Wheels for sections BEFORE this one (all pokemon previously available to catch)
-        earlier_wheels = db().table("wheels").select("pokemon,section").in_("version", version_filter(version)).execute()
-        earlier_pokemon = set()
-        for r in earlier_wheels.data:
-            try:
-                wi = section_order.index(r["section"])
-                if wi < current_idx:
-                    earlier_pokemon.add(r["pokemon"])
-            except ValueError:
-                pass
-
-        # Bonus pool: all pokemon that were available in earlier sections but not yet caught or excluded
-        bonus_pool = sorted(p for p in earlier_pokemon if p not in caught_names and p not in excluded)
-
-        # Pokedex type colours
-        dex_result = db().table("pokedex").select("name,type1").execute()
-        dex_map = {r["name"]: r.get("type1", "normal").lower() for r in dex_result.data}
-
-        bonus_items = [{"name": p, "image": "", "type": dex_map.get(p, "normal"), "weight": 1} for p in bonus_pool]
-
-        # -- Cull pool: alive non-mandatory, non-excluded team members (>= 10 threshold)
-        all_catches = db().table("trainer_catches").select("*").eq("trainer", trainer_name).order("id").execute()
-        alive_team = [r for r in all_catches.data if r.get("status","") != "fainted"]
-        # Exclude already-culled
-        culled_result = db().table("journey_results").select("pokemon").eq("trainer", trainer_name).eq("spin_type", "BonusCull").execute()
-        culled_names = set(r["pokemon"] for r in culled_result.data)
-        non_mandatory_alive = [r["pokemon"] for r in alive_team if r["pokemon"] not in mandate_names and r["pokemon"] not in culled_names]
-        cull_eligible = len(non_mandatory_alive) >= 10
-        cull_items = [{"name": p, "image": "", "type": dex_map.get(p, "normal"), "weight": 1} for p in non_mandatory_alive] if cull_eligible else []
-
-        return ok({
+    for s in need:
+        if s not in section_idx:
+            out[s] = {"bonusPool": [], "cullPool": [], "noBonus": True}
+            continue
+        idx = section_idx[s]
+        earlier = {r["pokemon"] for r in wheel_rows if section_idx.get(r["section"], idx) < idx}
+        bonus_items = [item(p) for p in sorted(earlier) if p not in caught and p not in excluded]
+        out[s] = {
             "bonusPool": bonus_items,
             "cullPool": cull_items,
             "noBonus": len(bonus_items) == 0,
             "cullEligible": cull_eligible,
-            "sectionName": section_name,
-        })
+            "sectionName": s,
+        }
+    return out
+
+def get_bonus_wheel_data(params):
+    try:
+        trainer_name = params.get("trainerName", [""])[0].lower()
+        section_name = params.get("sectionName", [""])[0]
+        version = params.get("version", ["FireRed"])[0]
+        return ok(_bonus_wheels(trainer_name, version, section_name)[section_name])
+    except Exception as e:
+        return err(str(e))
+
+def get_all_bonus_wheel_data(params):
+    """Every section's bonus wheel in one request (the app used to ask once per section)."""
+    try:
+        trainer_name = params.get("trainerName", [""])[0].lower()
+        version = params.get("version", ["FireRed"])[0]
+        return ok(_bonus_wheels(trainer_name, version))
     except Exception as e:
         return err(str(e))
 
@@ -407,24 +476,14 @@ def get_encounter_data(params):
 
 def get_evolution_data(params):
     try:
-        result = db().table("evolutions").select("*").execute()
-        evo_map = {}
-        for r in result.data:
-            base = r["base"]
-            evolved = r["evolved"]
-            evo_map.setdefault(base, [])
-            evo_map.setdefault(evolved, [])
-            if evolved not in evo_map[base]:
-                evo_map[base].append(evolved)
-            if base not in evo_map[evolved]:
-                evo_map[evolved].append(base)
+        evo_map = evo_family_map()
         return ok(evo_map)
     except Exception as e:
         return err(str(e))
 
 def get_full_evolution_map(params):
     try:
-        result = db().table("evolutions").select("*").execute()
+        result = cached_rows("evolutions")
         next_evo_map = {}
         for r in result.data:
             s1 = r["base"]
@@ -461,7 +520,7 @@ def get_journey_wheel_data(params):
         version = params.get("version", ["FireRed"])[0]
         trainer_name = params.get("trainerName", [""])[0].lower()
 
-        wheel_result = db().table("wheels").select("pokemon").eq("section", section_name).in_("version", version_filter(version)).execute()
+        wheel_result = cached_rows("wheels", version, section_name)
         section_pokemon = [r["pokemon"] for r in wheel_result.data]
 
         # Already spun for this section (so we don't offer the same slot twice)
@@ -477,8 +536,7 @@ def get_journey_wheel_data(params):
         list_to_use = available if available else [p for p in section_pokemon if p not in excluded]
         random.shuffle(list_to_use)
 
-        dex_result = db().table("pokedex").select("name,type1").execute()
-        dex_map = {r["name"]: r.get("type1", "normal").lower() for r in dex_result.data}
+        dex_map = dex_types()
 
         wheel_items = [{"name": p, "image": "", "type": dex_map.get(p, "normal"), "weight": 1} for p in list_to_use]
         return ok({"wheelData": wheel_items, "currentGame": version, "targetRow": 0, "sectionName": section_name, "spinType": spin_type})
@@ -490,7 +548,7 @@ def get_elite4_wheel_data(params):
         version = params.get("version", ["FireRed"])[0]
         trainer_name = params.get("trainerName", [""])[0].lower()
 
-        wheel_result = db().table("wheels").select("pokemon").eq("section", "Indigo Plateau").in_("version", version_filter(version)).execute()
+        wheel_result = cached_rows("wheels", version, "Indigo Plateau")
         section_pokemon = [r["pokemon"] for r in wheel_result.data]
 
         excluded_result = db().table("journey_results").select("pokemon").eq("trainer", trainer_name).eq("spin_type", "Exclude").execute()
@@ -503,8 +561,7 @@ def get_elite4_wheel_data(params):
         if not available:
             return ok({"noNewPokemon": True})
 
-        dex_result = db().table("pokedex").select("name,type1").execute()
-        dex_map = {r["name"]: r.get("type1", "normal").lower() for r in dex_result.data}
+        dex_map = dex_types()
 
         random.shuffle(available)
         wheel_items = [{"name": p, "image": "", "type": dex_map.get(p, "normal"), "weight": 1} for p in available]
@@ -518,7 +575,7 @@ def get_2player_picks(params):
         version = params.get("version", ["FireRed"])[0]
         trainer_name = params.get("trainerName", [""])[0].lower()
 
-        wheel_result = db().table("wheels").select("pokemon").eq("section", section_name).in_("version", version_filter(version)).execute()
+        wheel_result = cached_rows("wheels", version, section_name)
         section_pokemon = [r["pokemon"] for r in wheel_result.data]
 
         if section_name == "Indigo Plateau":
@@ -530,8 +587,7 @@ def get_2player_picks(params):
             if not section_pokemon:
                 return ok({"noNewPokemon": True})
 
-        dex_result = db().table("pokedex").select("name,type1").execute()
-        dex_map = {r["name"]: r.get("type1", "normal").lower() for r in dex_result.data}
+        dex_map = dex_types()
 
         random.shuffle(section_pokemon)
         picks = section_pokemon[:min(3, len(section_pokemon))]
@@ -546,7 +602,7 @@ def get_punishment_data(params):
         version = params.get("version", ["FireRed"])[0]
 
         # Fetch this version's sections in order
-        sections_result = db().table("sections").select("short_name").in_("version", version_filter(version)).order("id").execute()
+        sections_result = cached_rows("sections", version)
         section_order = [r["short_name"] for r in sections_result.data]
 
         def section_index(name):
@@ -566,7 +622,7 @@ def get_punishment_data(params):
             if expires_idx >= current_idx:
                 active_names.add(r["punishment"])
 
-        pun_result = db().table("punishments").select("*").execute()
+        pun_result = cached_rows("punishments")
         formatted = []
         for r in pun_result.data:
             name = r["name"]
@@ -957,7 +1013,7 @@ def get_friend_view_data(params):
         catches_data = db().table("trainer_catches").select("*").eq("trainer", friend_name).order("id").execute()
         pun_data = db().table("punishment_results").select("*").eq("trainer", friend_name).execute()
 
-        sections_result = db().table("sections").select("*").in_("version", version_filter(version)).order("id").execute()
+        sections_result = cached_rows("sections", version)
         sections_data = [{
             "shortName": r["short_name"],
             "fullName": r.get("full_name", ""),
@@ -965,17 +1021,7 @@ def get_friend_view_data(params):
             "levelCap": r.get("level_cap", "")
         } for r in sections_result.data]
 
-        evo_result = db().table("evolutions").select("*").execute()
-        evo_map = {}
-        for r in evo_result.data:
-            base = r["base"]
-            evolved = r["evolved"]
-            evo_map.setdefault(base, [])
-            evo_map.setdefault(evolved, [])
-            if evolved not in evo_map[base]:
-                evo_map[base].append(evolved)
-            if base not in evo_map[evolved]:
-                evo_map[evolved].append(base)
+        evo_map = evo_family_map()
 
         enc_result = db().table("master_encounters").select("*").in_("version", version_filter(version)).order("id").execute()
         encounter_data = {}
@@ -1219,7 +1265,7 @@ def get_journey_image_data(params):
         display_name = row.get("display_name") or trainer
         version = row.get("version") or "FireRed"
 
-        sections_result = db().table("sections").select("*").in_("version", version_filter(version)).order("id").execute()
+        sections_result = cached_rows("sections", version)
         sections = [{"shortName": r["short_name"], "fullName": r.get("full_name",""), "levelCap": r.get("level_cap",""), "bossImage": r.get("boss_image","")} for r in sections_result.data]
 
         journey_data = db().table("journey_results").select("*").eq("trainer", trainer).execute()
@@ -1234,17 +1280,7 @@ def get_journey_image_data(params):
 
         # Evolution family map, so a mandate that later evolved (e.g. Machop -> Machoke)
         # still correctly dedupes against its caught entry instead of appearing twice
-        evo_result = db().table("evolutions").select("*").execute()
-        evo_map = {}
-        for r in evo_result.data:
-            base = r["base"]
-            evolved = r["evolved"]
-            evo_map.setdefault(base, [])
-            evo_map.setdefault(evolved, [])
-            if evolved not in evo_map[base]:
-                evo_map[base].append(evolved)
-            if base not in evo_map[evolved]:
-                evo_map[evolved].append(base)
+        evo_map = evo_family_map()
 
         def get_family(pkmn_name):
             family = {pkmn_name: True}
@@ -1716,482 +1752,25 @@ startGeneration();
     except Exception as e:
         return f"<html><body style='background:#1a1a1a;color:white;padding:30px;text-align:center;'><h2>Error</h2><p>{str(e)}</p></body></html>", "text/html"
 
-def serve_picks_html(params):
-    try:
-        trainer = params.get("trainer", [""])[0].strip().lower()
-        section_name = params.get("section", [""])[0].strip()
+FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://lotto-locke.com").rstrip("/")
 
-        trainer_result = db().table("trainers").select("display_name,version").eq("trainer", trainer).execute()
-        display_name = trainer
-        trainer_version = "FireRed"
-        if trainer_result.data:
-            display_name = trainer_result.data[0].get("display_name") or trainer
-            trainer_version = trainer_result.data[0].get("version") or "FireRed"
-
-        # Query with the correct game prefix so HGSS sections (hgss:Whitney etc.) are found
-        prefixed_section = pfx(trainer_version, section_name)
-        journey_result = db().table("journey_results").select("*").eq("trainer", trainer).eq("section", prefixed_section).execute()
-
-        picks = sorted(
-            [r for r in journey_result.data if r["spin_type"] in ["Pick1","Pick2","Pick3"]],
-            key=lambda r: r["spin_type"]
-        )
-        mandate_row = next((r for r in journey_result.data if r["spin_type"] == "Mandate"), None)
-        exclude_row = next((r for r in journey_result.data if r["spin_type"] == "Exclude"), None)
-
-        base_url = "https://lotto-locke.com"
-        api_base = "https://lotto-locke-api.onrender.com"
-
-        mandate = mandate_row["pokemon"] if mandate_row else None
-        exclude = exclude_row["pokemon"] if exclude_row else None
-        already_chosen = mandate and exclude
-
-        def pkmn_img(name):
-            img_name = name.lower().replace(" ", "-").replace(".", "").replace("'", "")
-            if name == "Nidoran\u2640": img_name = "nidoran-f"
-            if name == "Nidoran\u2642": img_name = "nidoran-m"
-            return f"https://img.pokemondb.net/sprites/heartgold-soulsilver/normal/{img_name}.png"
-
-        def build_picks_html(picks, mandate, exclude):
-            if not picks:
-                return '<p style="color:#aaa;text-align:center;">No picks have been generated for this section yet.</p>'
-            html = ""
-            for idx, pick_row in enumerate(picks):
-                pkmn = pick_row["pokemon"]
-                img_url = pkmn_img(pkmn)
-                is_mandated = mandate == pkmn
-                is_excluded = exclude == pkmn
-                border = "#2ed573" if is_mandated else ("#ff4757" if is_excluded else "#444")
-                bg = "#1a2e21" if is_mandated else ("#2e1a1a" if is_excluded else "#2a2a2a")
-                html += f'<div style="background:{bg};border-radius:14px;padding:16px;text-align:center;border:2px solid {border};flex:1;min-width:110px;max-width:160px;">'
-                html += f'<div style="color:#aaa;font-size:11px;margin-bottom:6px;">Option {idx+1}</div>'
-                html += f'<img src="{img_url}" style="width:70px;height:70px;" onerror="this.onerror=null;">'
-                html += f'<div style="font-weight:bold;font-size:14px;margin-top:6px;color:#fff;">{pkmn}</div>'
-                if is_mandated:
-                    html += f'<div style="background:#2ed573;color:#000;padding:4px 8px;border-radius:8px;font-size:11px;font-weight:bold;margin-top:6px;display:flex;align-items:center;justify-content:center;gap:6px;">&#10003; Mandated<button class="unchoose-btn" data-type="Mandate" style="background:none;border:none;color:#000;font-size:14px;cursor:pointer;padding:0;line-height:1;opacity:0.6;">&#x2715;</button></div>'
-                elif is_excluded:
-                    html += f'<div style="background:#ff4757;color:#fff;padding:4px 8px;border-radius:8px;font-size:11px;font-weight:bold;margin-top:6px;display:flex;align-items:center;justify-content:center;gap:6px;">&#10007; Excluded<button class="unchoose-btn" data-type="Exclude" style="background:none;border:none;color:#fff;font-size:14px;cursor:pointer;padding:0;line-height:1;opacity:0.7;">&#x2715;</button></div>'
-                else:
-                    html += '<div style="display:flex;flex-direction:column;gap:4px;margin-top:8px;">'
-                    if not mandate:
-                        html += f'<button class="choose-btn" data-pkmn="{pkmn}" data-type="Mandate" style="background:#2ed573;color:#000;border:none;border-radius:6px;padding:7px;font-weight:bold;cursor:pointer;font-size:11px;">&#10003; Mandate</button>'
-                    if not exclude:
-                        html += f'<button class="choose-btn" data-pkmn="{pkmn}" data-type="Exclude" style="background:#ff4757;color:#fff;border:none;border-radius:6px;padding:7px;font-weight:bold;cursor:pointer;font-size:11px;">&#10007; Exclude</button>'
-                    html += '</div>'
-                html += '</div>'
-            return html
-
-        picks_html = build_picks_html(picks, mandate, exclude)
-        status_msg = '<div style="background:#1a2e21;border:1px solid #2ed573;border-radius:10px;padding:12px;margin-bottom:16px;color:#2ed573;font-size:13px;text-align:center;">Both picks have been made for this section!</div>' if already_chosen else ""
-
-        html = f'''<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-body{{margin:0;padding:0;background:#1a1a1a;color:white;font-family:'Segoe UI',sans-serif;}}
-.container{{max-width:560px;margin:0 auto;padding:20px 14px;}}
-h1{{color:#ff4757;font-size:20px;margin-bottom:4px;}}
-.subtitle{{color:#aaa;font-size:13px;margin-bottom:18px;}}
-.picks-row{{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-bottom:16px;}}
-.start-btn{{display:block;max-width:280px;margin:24px auto 0;padding:14px;background:#ff4757;color:white;border:none;border-radius:12px;font-size:14px;font-weight:bold;cursor:pointer;text-align:center;text-decoration:none;}}
-#status{{color:#2ed573;font-size:13px;margin-top:10px;text-align:center;min-height:20px;}}
-</style>
-</head><body>
-<div class="container">
-<h1>Pokemon Lotto-Locke</h1>
-<div class="subtitle">{display_name}'s picks for <strong style="color:#fff;">{section_name}</strong></div>
-{status_msg}
-<div class="picks-row" id="picks-row">{picks_html}</div>
-<div id="status"></div>
-{"" if already_chosen else f"<p style='color:#aaa;font-size:12px;text-align:center;margin:0 0 4px;'>Tell {display_name} which Pokemon to mandate and which to exclude!</p>"}
-<a href="{base_url}" class="start-btn">&#127918; Start Your Own Adventure</a>
-</div>
-<script>
-var API_BASE = "{api_base}";
-var TRAINER = "{trainer}";
-var SECTION = "{section_name}";
-var VERSION = "{trainer_version}";
-
-function setStatus(msg) {{
-    document.getElementById("status").innerText = msg;
-}}
-
-function disableButtons() {{
-    var btns = document.querySelectorAll("button");
-    for (var i = 0; i < btns.length; i++) btns[i].disabled = true;
-}}
-
-function choose(pkmn, spinType) {{
-    disableButtons();
-    setStatus("Saving...");
-    fetch(API_BASE + "?action=saveJourneyResult", {{
-        method: "POST",
-        headers: {{"Content-Type": "application/json"}},
-        body: JSON.stringify({{trainerName: TRAINER, sectionName: SECTION, spinType: spinType, pokemon: pkmn, version: VERSION}})
-    }})
-    .then(function() {{
-        return fetch(API_BASE + "?action=getPicksState&trainer=" + encodeURIComponent(TRAINER) + "&section=" + encodeURIComponent(SECTION));
-    }})
-    .then(function(r) {{ return r.json(); }})
-    .then(function(state) {{
-        renderPicksFromState(state);
-        setStatus("");
-    }})
-    .catch(function() {{ setStatus("Error saving. Please refresh the page."); }});
-}}
-
-function unchoose(spinType) {{
-    disableButtons();
-    setStatus("Removing...");
-    fetch(API_BASE + "?action=deleteJourneyResult", {{
-        method: "POST",
-        headers: {{"Content-Type": "application/json"}},
-        body: JSON.stringify({{trainerName: TRAINER, sectionName: SECTION, spinType: spinType}})
-    }})
-    .then(function() {{
-        return fetch(API_BASE + "?action=getPicksState&trainer=" + encodeURIComponent(TRAINER) + "&section=" + encodeURIComponent(SECTION));
-    }})
-    .then(function(r) {{ return r.json(); }})
-    .then(function(state) {{
-        renderPicksFromState(state);
-        setStatus("");
-    }})
-    .catch(function() {{ setStatus("Error. Please refresh the page."); }});
-}}
-
-function attachListeners() {{
-    document.querySelectorAll(".choose-btn").forEach(function(btn) {{
-        btn.addEventListener("click", function() {{
-            choose(this.getAttribute("data-pkmn"), this.getAttribute("data-type"));
-        }});
-    }});
-    document.querySelectorAll(".unchoose-btn").forEach(function(btn) {{
-        btn.addEventListener("click", function() {{
-            unchoose(this.getAttribute("data-type"));
-        }});
-    }});
-}}
-
-function renderPicksFromState(state) {{
-    var picks = state.picks || [];
-    var mandate = state.mandate;
-    var exclude = state.exclude;
-    var allChosen = mandate && exclude;
-    var html = "";
-    picks.forEach(function(pick, idx) {{
-        var pkmn = pick.pokemon;
-        var imgName = pkmn.toLowerCase().replace(/\\s+/g, "-").replace(/\\./g, "").replace(/'/g, "");
-        if (pkmn === "Nidoran\u2640") imgName = "nidoran-f";
-        if (pkmn === "Nidoran\u2642") imgName = "nidoran-m";
-        var hgUrl = "https://img.pokemondb.net/sprites/heartgold-soulsilver/normal/" + imgName + ".png";
-        var isMandated = mandate === pkmn;
-        var isExcluded = exclude === pkmn;
-        var border = isMandated ? "#2ed573" : (isExcluded ? "#ff4757" : "#444");
-        var bg = isMandated ? "#1a2e21" : (isExcluded ? "#2e1a1a" : "#2a2a2a");
-        html += '<div style="background:' + bg + ';border-radius:14px;padding:16px;text-align:center;border:2px solid ' + border + ';flex:1;min-width:110px;max-width:160px;">';
-        html += '<div style="color:#aaa;font-size:11px;margin-bottom:6px;">Option ' + (idx+1) + '</div>';
-        html += '<img src="' + hgUrl + '" style="width:70px;height:70px;" onerror="this.onerror=null;">';
-        html += '<div style="font-weight:bold;font-size:14px;margin-top:6px;color:#fff;">' + pkmn + '</div>';
-        if (isMandated) {{
-            html += '<div style="background:#2ed573;color:#000;padding:4px 8px;border-radius:8px;font-size:11px;font-weight:bold;margin-top:6px;display:flex;align-items:center;justify-content:center;gap:6px;">\u2713 Mandated<button class="unchoose-btn" data-type="Mandate" style="background:none;border:none;color:#000;font-size:14px;cursor:pointer;padding:0;line-height:1;opacity:0.6;">&#x2715;</button></div>';
-        }} else if (isExcluded) {{
-            html += '<div style="background:#ff4757;color:#fff;padding:4px 8px;border-radius:8px;font-size:11px;font-weight:bold;margin-top:6px;display:flex;align-items:center;justify-content:center;gap:6px;">\u2717 Excluded<button class="unchoose-btn" data-type="Exclude" style="background:none;border:none;color:#fff;font-size:14px;cursor:pointer;padding:0;line-height:1;opacity:0.7;">&#x2715;</button></div>';
-        }} else {{
-            html += '<div style="display:flex;flex-direction:column;gap:4px;margin-top:8px;">';
-            if (!mandate) html += '<button class="choose-btn" data-pkmn="' + pkmn + '" data-type="Mandate" style="background:#2ed573;color:#000;border:none;border-radius:6px;padding:7px;font-weight:bold;cursor:pointer;font-size:11px;">\u2713 Mandate</button>';
-            if (!exclude) html += '<button class="choose-btn" data-pkmn="' + pkmn + '" data-type="Exclude" style="background:#ff4757;color:#fff;border:none;border-radius:6px;padding:7px;font-weight:bold;cursor:pointer;font-size:11px;">\u2717 Exclude</button>';
-            html += '</div>';
-        }}
-        html += '</div>';
-    }});
-    document.getElementById("picks-row").innerHTML = html;
-    attachListeners();
-    if (allChosen) {{
-        var existing = document.getElementById("all-chosen-msg");
-        if (!existing) {{
-            var msg = document.createElement("div");
-            msg.id = "all-chosen-msg";
-            msg.style = "background:#1a2e21;border:1px solid #2ed573;border-radius:10px;padding:12px;margin-bottom:16px;color:#2ed573;font-size:13px;text-align:center;";
-            msg.innerText = "Both picks have been made for this section!";
-            document.getElementById("picks-row").parentNode.insertBefore(msg, document.getElementById("picks-row"));
-        }}
-    }}
-}}
-
-document.addEventListener("DOMContentLoaded", function() {{
-    attachListeners();
-}});
-</script>
-</body></html>'''
-        return html, "text/html"
-    except Exception as e:
-        return f"<html><body style='background:#1a1a1a;color:white;padding:30px;'><h2>Error</h2><p>{str(e)}</p></body></html>", "text/html"
-
-def serve_friend_view_html(params):
-    try:
-        code = params.get("code", [""])[0]
-        if not code:
-            return "<html><body style='background:#1a1a1a;color:white;padding:30px;text-align:center;'><h2>Invalid link</h2></body></html>", "text/html"
-
-        parts = code.rsplit("-", 1)
-        if len(parts) != 2:
-            return "<html><body style='background:#1a1a1a;color:white;padding:30px;text-align:center;'><h2>Invalid link</h2></body></html>", "text/html"
-
+def friend_view_redirect(params):
+    """Old /friend?code=<trainer>-<shareCode> share links now open the
+    friend view inside the main app."""
+    code = params.get("code", [""])[0]
+    parts = code.rsplit("-", 1)
+    if len(parts) == 2:
         trainer_name, share_code = parts[0].lower(), parts[1]
-
         result = db().table("trainers").select("share_code").eq("trainer", trainer_name).execute()
-        if not result.data or result.data[0].get("share_code") != share_code:
-            return "<html><body style='background:#1a1a1a;color:white;padding:30px;text-align:center;'><h2>Journey not found</h2><p style='color:#aaa;'>This link may be invalid or expired.</p></body></html>", "text/html"
+        if result.data and result.data[0].get("share_code") == share_code:
+            return f"{FRONTEND_URL}/?friend={quote(trainer_name)}"
+    return f"{FRONTEND_URL}/?friend=invalid"
 
-        data_json = get_friend_view_data({"friendTrainerName": [trainer_name]})
-        data = json.loads(data_json)
-        if "error" in data:
-            return f"<html><body style='background:#1a1a1a;color:white;padding:30px;text-align:center;'><h2>Error</h2><p>{data['error']}</p></body></html>", "text/html"
-
-        base_url = "https://lotto-locke.com"
-
-        html = build_friend_view_html(data, base_url)
-        return html, "text/html"
-    except Exception as e:
-        return f"<html><body style='background:#1a1a1a;color:white;padding:30px;text-align:center;'><h2>Error</h2><p>{str(e)}</p></body></html>", "text/html"
-
-def build_friend_view_html(data, base_url):
-    display_name = data.get("displayName", "")
-    version = data.get("version", "FireRed")
-    game_mode = data.get("gameMode", "solo")
-    sections_data = data.get("sectionsData", [])
-    spin_map = data.get("spinMap", {})
-    catch_map = data.get("catchMap", {})
-    encounter_data = data.get("encounterData", {})
-    defeated_sections = data.get("defeatedSections", [])
-    current_section_index = data.get("currentSectionIndex", 0)
-    team_mandatory = data.get("teamMandatory", [])
-    team_regular = data.get("teamRegular", [])
-    team_graveyard = data.get("teamGraveyard", [])
-    active_punishments = data.get("activePunishments", [])
-    evo_map = data.get("evoMap", {})
-
-
-    def pkmn_img(name):
-        img = name.lower().replace(" ", "-").replace(".", "").replace("'", "")
-        if name == "Nidoran\u2640": img = "nidoran-f"
-        if name == "Nidoran\u2642": img = "nidoran-m"
-        return f"https://img.pokemondb.net/sprites/heartgold-soulsilver/normal/{img}.png"
-
-    def team_card(p):
-        route_label = "Trade" if p.get("traded") else p.get("route", "").replace("route-", "").replace("-", " ")
-        color = "#f0a500" if p.get("traded") else "#bbb"
-        mand_class = " mandatory" if p.get("isMand") else ""
-        faint_class = " fainted" if p.get("fainted") else ""
-        skull = '<div class="fainted-overlay" style="cursor:default;pointer-events:none;">\U0001f480</div>' if p.get("fainted") else ""
-        return f'<div class="team-member{mand_class}{faint_class}">{skull}<img src="{pkmn_img(p["name"])}" style="width:56px;height:56px;" onerror="this.onerror=null;"><div style="font-weight:bold;margin-top:4px;font-size:10px;color:#fff;">{p["name"]}</div><div style="font-size:9px;color:{color};">{route_label}</div></div>'
-
-    team_html = ""
-    if team_mandatory or team_regular or team_graveyard:
-        team_html = '<div id="team-section"><div id="team-section-title">My Team</div><div id="team-content">'
-        if team_mandatory:
-            team_html += '<div id="team-mandatory-box"><h3>Mandated</h3><div id="team-mandatory-grid">'
-            for p in team_mandatory: team_html += team_card(p)
-            team_html += '</div></div>'
-        team_html += '<div id="team-regular-grid">'
-        for p in team_regular: team_html += team_card(p)
-        team_html += '</div></div>'
-        if team_graveyard:
-            team_html += '<div id="team-graveyard-box"><div style="font-size:11px;font-weight:bold;color:#666;text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;">\U0001f480 Graveyard</div><div id="team-graveyard-grid">'
-            for p in team_graveyard: team_html += team_card(p)
-            team_html += '</div></div>'
-        team_html += '</div>'
-
-    pun_html = ""
-    if active_punishments:
-        pun_html = '<div class="punishment-banner"><h4>Active Punishments</h4>'
-        for p in active_punishments:
-            pun_html += f'<div class="punishment-item"><div class="punishment-item-name">{p[1] if len(p)>1 else ""}</div><div class="punishment-item-text">{p[2] if len(p)>2 else ""}</div><div class="punishment-item-duration">Until after: {p[5] if len(p)>5 else ""}</div></div>'
-        pun_html += '</div>'
-
-    sections_html = ""
-    STARTERS = ["Bulbasaur", "Charmander", "Squirtle"]
-    starter_catch = catch_map.get("route-oaks-lab")
-
-    for index, section in enumerate(sections_data):
-        is_current = index == current_section_index
-        is_completed = index < current_section_index
-        spins = spin_map.get(section["shortName"], {"picks": []})
-        badge = BADGE_MAP.get(section["shortName"])
-        badge_html = ""
-        if is_completed and badge:
-            if "emoji" in badge:
-                badge_html = f'<div class="section-badge-wrap"><span class="section-badge-emoji" title="{badge["name"]}">{badge["emoji"]}</span></div>'
-            elif "url" in badge:
-                badge_html = f'<div class="section-badge-wrap"><img class="section-badge-img" src="{badge["url"]}" title="{badge["name"]}" onerror="this.style.display=\'none\'"></div>'
-
-        boss_img = f'<img class="section-boss-img" src="{section["bossImage"]}" onerror="this.style.display=\'none\'">' if section.get("bossImage") else '<div class="section-boss-placeholder">&#127942;</div>'
-
-        card = f'<div class="section-card{" current" if is_current else ""}{" completed" if is_completed else ""}">'
-        card += f'<div class="section-card-header" onclick="this.nextElementSibling.classList.toggle(\'open\')">'
-        card += boss_img
-        card += f'<div class="section-info"><div class="section-name">{section["shortName"]}'
-        if is_current: card += ' <span class="current-badge">CURRENT</span>'
-        card += f'</div><div class="section-fullname">{section["fullName"]}</div></div>'
-        card += f'<div class="section-levelcap">Lv.{section["levelCap"]}</div>'
-        if badge_html: card += badge_html
-        card += '</div>'
-        card += f'<div class="section-card-body{" open" if is_current else ""}">'
-
-        step = 1
-        if index > 0:
-            card += f'<div class="step-label">Step {step}: Punishment Wheel</div>'
-            step += 1
-            sec_pun = next((p for p in active_punishments if len(p) > 4 and p[4] == section["shortName"]), None)
-            if sec_pun:
-                card += f'<div class="punishment-spin-result"><div style="flex:1;"><div class="punishment-spin-result-name">Punishment: {sec_pun[1]}</div><div style="color:#ccc;font-size:11px;margin-top:2px;">{sec_pun[2] if len(sec_pun)>2 else ""}</div><div style="font-size:10px;color:#ccc;margin-top:2px;">Until after: {sec_pun[5] if len(sec_pun)>5 else ""}</div></div></div>'
-            else:
-                card += '<div style="font-size:11px;color:#555;font-style:italic;padding:4px 0;">No punishment spun yet.</div>'
-
-        if game_mode == "solo":
-            card += f'<div class="step-label">Step {step}: Exclude Wheel</div>'; step += 1
-            if spins.get("exclude"):
-                card += f'<div class="spin-result" style="border-left:4px solid #ff4757;"><img src="{pkmn_img(spins["exclude"])}" style="width:44px;height:44px;" onerror="this.onerror=null;"><div><div class="spin-result-label">Excluded</div><div class="spin-result-name">{spins["exclude"]}</div></div></div>'
-            else:
-                card += '<div style="font-size:11px;color:#555;font-style:italic;padding:4px 0;">Not yet spun.</div>'
-            card += f'<div class="step-label">Step {step}: Mandate Wheel</div>'; step += 1
-            if spins.get("mandate"):
-                card += f'<div class="spin-result" style="border-left:4px solid #2ed573;"><img src="{pkmn_img(spins["mandate"])}" style="width:44px;height:44px;" onerror="this.onerror=null;"><div><div class="spin-result-label">Mandated</div><div class="spin-result-name">{spins["mandate"]}</div></div></div>'
-            else:
-                card += '<div style="font-size:11px;color:#555;font-style:italic;padding:4px 0;">Not yet spun.</div>'
-        else:
-            card += f'<div class="step-label">Step {step}: Friend\'s Picks</div>'; step += 1
-            if spins.get("mandate") and spins.get("exclude"):
-                card += f'<div class="spin-result" style="border-left:4px solid #ff4757;margin-bottom:4px;"><img src="{pkmn_img(spins["exclude"])}" style="width:44px;height:44px;" onerror="this.onerror=null;"><div><div class="spin-result-label">Excluded</div><div class="spin-result-name">{spins["exclude"]}</div></div></div>'
-                card += f'<div class="spin-result" style="border-left:4px solid #2ed573;"><img src="{pkmn_img(spins["mandate"])}" style="width:44px;height:44px;" onerror="this.onerror=null;"><div><div class="spin-result-label">Mandated</div><div class="spin-result-name">{spins["mandate"]}</div></div></div>'
-            elif spins.get("picks"):
-                card += '<div class="picks-container"><div class="picks-row">'
-                for idx2, pick in enumerate(sorted(spins["picks"], key=lambda x: x["spinType"])):
-                    is_mand = spins.get("mandate") == pick["pokemon"]
-                    is_excl = spins.get("exclude") == pick["pokemon"]
-                    card += f'<div class="pick-card{" pick-mandated" if is_mand else ""}{" pick-excluded" if is_excl else ""}"><div class="pick-card-label">Option {idx2+1}</div><img src="{pkmn_img(pick["pokemon"])}" style="width:56px;height:56px;" onerror="this.onerror=null;"><div class="pick-card-name">{pick["pokemon"]}</div>'
-                    if is_mand: card += '<div class="pick-chosen-label pick-chosen-mandate">&#x2713; Mandated</div>'
-                    elif is_excl: card += '<div class="pick-chosen-label pick-chosen-exclude">&#x2717; Excluded</div>'
-                    card += '</div>'
-                card += '</div></div>'
-            else:
-                card += '<div style="font-size:11px;color:#555;font-style:italic;padding:4px 0;">Picks not yet generated.</div>'
-
-        if section["shortName"] == "Brock":
-            card += f'<div class="step-label">Step {step}: Starter Pokemon</div>'; step += 1
-            oaks = next((r for r in encounter_data.get(section["shortName"], []) if r["name"] == "Oak's Lab"), None)
-            starter_pool = oaks["pokemon"] if oaks else STARTERS
-            card += '<div class="starter-section"><div class="starter-section-label">&#127981; Oak\'s Lab</div><div class="pkmn-grid">'
-            for pn in starter_pool:
-                is_caught = starter_catch and starter_catch.get("name") == pn
-                is_locked = starter_catch and not is_caught
-                cc = "selected" if is_caught else ("locked" if is_locked else "")
-                card += f'<div class="pkmn-card {cc}" style="cursor:default;"><img src="{pkmn_img(pn)}" onerror="this.onerror=null;" loading="lazy"><br>{pn}</div>'
-            card += '</div></div>'
-
-        card += f'<div class="step-label">Step {step}: Pokemon Caught</div>'; step += 1
-        routes = encounter_data.get(section["shortName"], [])
-        catch_routes = [r for r in routes if r["name"] != "Oak's Lab"] if section["shortName"] == "Brock" else routes
-        if catch_routes:
-            card += '<div class="encounter-section">'
-            for route in catch_routes:
-                route_id = "route-" + route["name"].replace(" ", "-").replace("'", "")
-                caught_here = catch_map.get(route_id)
-                card += f'<div class="route-row{" completed" if caught_here else ""}"><div class="route-label">{route["name"]}</div><div class="pkmn-grid">'
-                for pn in route["pokemon"]:
-                    is_caught = caught_here and caught_here.get("name") == pn
-                    cc = "selected" if is_caught else ("locked" if caught_here else "")
-                    card += f'<div class="pkmn-card {cc}" style="cursor:default;"><img src="{pkmn_img(pn)}" onerror="this.onerror=null;" loading="lazy"><br>{pn}</div>'
-                card += '</div></div>'
-            card += '</div>'
-        else:
-            card += '<div style="color:#555;font-size:11px;font-style:italic;padding:4px 0;">No catchable Pokemon in this section.</div>'
-
-        is_defeated = section["shortName"] in defeated_sections
-        card += f'<div class="step-label">Step {step}: Boss Battle</div>'
-        if is_defeated:
-            card += '<div style="background:#1a2e21;border:1px solid #2ed573;border-radius:8px;padding:8px 10px;font-size:12px;color:#2ed573;">&#x2713; Boss Defeated</div>'
-        elif index < current_section_index:
-            card += '<div style="font-size:11px;color:#555;font-style:italic;padding:4px 0;">Result not recorded.</div>'
-        else:
-            card += '<div style="font-size:11px;color:#555;font-style:italic;padding:4px 0;">Not yet reached.</div>'
-
-        card += '</div></div>'
-        sections_html += card
-
-    css = '''html,body{margin:0;padding:0;background:#1a1a1a;color:white;font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;}
-#top-bar{display:flex;flex-direction:row;align-items:center;justify-content:center;background:#111;border-bottom:1px solid #222;padding:4px 12px;min-height:44px;position:relative;}
-#trainer-badge-text{font-size:11px;color:#2ed573;text-align:center;flex:1;padding:0 80px;}
-.view-badge{background:#333;border:1px solid #555;border-radius:8px;padding:5px 10px;font-size:11px;color:#aaa;position:absolute;right:8px;}
-#main-view{max-width:780px;margin:0 auto;padding:12px 16px;box-sizing:border-box;}
-#team-section{margin-bottom:16px;}
-#team-section-title{font-size:13px;font-weight:bold;color:#2ed573;margin:0 0 10px 0;text-transform:uppercase;letter-spacing:1px;border-bottom:1px solid #2ed573;padding-bottom:6px;}
-#team-content{display:flex;flex-direction:row;gap:12px;flex-wrap:wrap;}
-#team-mandatory-box{border:2px solid #2ed573;border-radius:12px;padding:10px;flex-shrink:0;width:100%;box-sizing:border-box;}
-#team-mandatory-box h3{margin:0 0 8px 0;color:#2ed573;font-size:11px;text-transform:uppercase;letter-spacing:1px;}
-#team-mandatory-grid,#team-regular-grid,#team-graveyard-grid{display:flex;flex-wrap:wrap;gap:8px;}
-#team-regular-grid{flex:1;min-width:0;}
-#team-graveyard-box{margin-top:10px;border-top:1px solid #333;padding-top:10px;}
-.team-member{background:#2a2a2a;border-radius:10px;padding:8px;text-align:center;border:2px solid #444;position:relative;width:80px;box-sizing:border-box;flex-shrink:0;}
-.team-member.mandatory{border-color:#2ed573;background:#1a2e21;}
-.team-member.fainted img{filter:grayscale(100%);opacity:0.55;}
-.fainted-overlay{position:absolute;top:3px;right:5px;font-size:14px;line-height:1;cursor:default;}
-.punishment-banner{background:#1a0030;border:2px solid #4b0082;border-radius:12px;padding:10px 14px;margin-bottom:14px;}
-.punishment-banner h4{margin:0 0 8px 0;color:#cc88ff;font-size:12px;text-transform:uppercase;letter-spacing:1px;}
-.punishment-item{display:flex;align-items:flex-start;gap:8px;padding:5px 0;border-bottom:1px solid #2a0050;font-size:12px;}
-.punishment-item:last-child{border-bottom:none;}
-.punishment-item-name{font-weight:bold;color:#cc88ff;width:90px;min-width:90px;flex-shrink:0;font-size:11px;}
-.punishment-item-text{color:#ccc;flex:1;min-width:0;word-wrap:break-word;}
-.punishment-item-duration{color:#ccc;font-size:10px;white-space:nowrap;flex-shrink:0;}
-.punishment-spin-result{display:flex;align-items:flex-start;gap:8px;background:#1a0030;border:1px solid #4b0082;border-radius:10px;padding:8px 10px;margin-top:6px;font-size:12px;}
-.punishment-spin-result-name{font-weight:bold;color:#cc88ff;font-size:12px;}
-.section-card{background:#1e1e1e;border-radius:14px;border:2px solid #333;margin-bottom:14px;overflow:hidden;}
-.section-card.current{border-color:#ff4757;box-shadow:0 0 18px rgba(255,71,87,0.2);}
-.section-card.completed{border-color:#2ed573;opacity:0.88;}
-.section-card-header{display:flex;align-items:center;padding:12px 14px;gap:12px;cursor:pointer;}
-.section-boss-img{width:54px;height:54px;object-fit:contain;background:#2a2a2a;border-radius:50%;padding:3px;flex-shrink:0;}
-.section-boss-placeholder{width:54px;height:54px;background:#2a2a2a;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:22px;}
-.section-info{flex:1;min-width:0;}
-.section-name{font-size:14px;font-weight:bold;color:#fff;}
-.section-fullname{font-size:11px;color:#bbb;margin-top:1px;}
-.section-levelcap{background:#2a2a2a;padding:3px 8px;border-radius:16px;font-size:11px;font-weight:bold;color:#ffa500;white-space:nowrap;flex-shrink:0;}
-.current-badge{background:#ff4757;color:white;font-size:9px;font-weight:bold;padding:1px 6px;border-radius:8px;margin-left:6px;}
-.section-badge-wrap{flex-shrink:0;width:36px;height:36px;display:flex;align-items:center;justify-content:center;}
-.section-badge-img{width:36px;height:36px;object-fit:contain;filter:drop-shadow(0 0 4px rgba(255,215,0,0.6));}
-.section-badge-emoji{font-size:26px;line-height:1;}
-.section-card-body{padding:0 14px 14px 14px;display:none;}
-.section-card-body.open{display:block;}
-.step-label{font-size:10px;font-weight:bold;color:#666;text-transform:uppercase;letter-spacing:1px;margin:12px 0 4px 0;}
-.spin-result{display:flex;align-items:center;gap:10px;background:#2a2a2a;border-radius:10px;padding:8px 10px;margin-top:6px;font-size:12px;}
-.spin-result-label{font-size:10px;color:#aaa;}
-.spin-result-name{font-weight:bold;font-size:13px;color:#fff;}
-.starter-section{margin-bottom:8px;background:#1a2030;border:1px solid #4a6fa5;border-radius:10px;padding:8px 10px;}
-.starter-section-label{font-size:10px;font-weight:bold;color:#7ec8e3;text-transform:uppercase;letter-spacing:1px;margin-bottom:6px;}
-.route-row{display:flex;align-items:flex-start;margin-bottom:6px;background:#252525;border-radius:8px;border:1px solid #333;}
-.route-row.completed{border-color:#2ed573;background:#1a2e21;opacity:0.85;}
-.route-label{width:80px;min-width:80px;padding:8px 6px;font-weight:bold;color:#ffa500;background:#2a2a2a;border-radius:8px 0 0 8px;font-size:10px;flex-shrink:0;word-wrap:break-word;line-height:1.3;}
-.pkmn-grid{display:flex;flex-wrap:wrap;padding:6px;gap:4px;flex:1;min-width:0;}
-.pkmn-card{text-align:center;width:62px;font-size:9px;padding:3px;border-radius:6px;flex-shrink:0;}
-.pkmn-card img{width:48px;height:48px;object-fit:contain;display:block;margin:0 auto;}
-.pkmn-card.selected{background:#2ed573!important;color:black;font-weight:bold;}
-.pkmn-card.locked{opacity:0.2;}
-.pkmn-card.locked img{filter:grayscale(100%);}
-.picks-container{margin-top:8px;}.picks-row{display:flex;gap:10px;flex-wrap:wrap;}
-.pick-card{background:#2a2a2a;border:2px solid #444;border-radius:12px;padding:10px;text-align:center;flex:1;min-width:100px;max-width:160px;}
-.pick-card.pick-mandated{border-color:#2ed573;background:#1a2e21;}
-.pick-card.pick-excluded{border-color:#ff4757;background:#2e1a1a;}
-.pick-card img{width:56px;height:56px;display:block;margin:0 auto;}
-.pick-card-name{font-weight:bold;font-size:12px;margin:4px 0;color:#fff;}
-.pick-card-label{font-size:10px;color:#aaa;margin-bottom:6px;}
-.pick-chosen-label{font-size:10px;font-weight:bold;padding:4px;border-radius:6px;margin-top:4px;}
-.pick-chosen-mandate{background:rgba(46,213,115,0.2);color:#2ed573;}
-.pick-chosen-exclude{background:rgba(255,71,87,0.2);color:#ff4757;}
-.start-btn{display:block;max-width:280px;margin:24px auto;padding:14px;background:#ff4757;color:white;border:none;border-radius:12px;font-size:14px;font-weight:bold;cursor:pointer;text-align:center;text-decoration:none;}
-@media(min-width:600px){#team-mandatory-box{width:auto;flex-shrink:0;min-width:160px;}#team-content{flex-wrap:nowrap;align-items:flex-start;}.team-member{width:90px;}.team-member img{width:64px;height:64px;}.pkmn-card{width:76px;font-size:11px;}.pkmn-card img{width:60px;height:60px;}.route-label{width:110px;min-width:110px;font-size:12px;padding:10px;}}'''
-
-    return f'''<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>{display_name}'s Lotto-Locke</title><style>{css}</style></head><body>
-<div id="top-bar"><span id="trainer-badge-text">Viewing {display_name}'s run - {version}</span><span class="view-badge">&#128064; Read-only</span></div>
-<div id="main-view">{team_html}{pun_html}<div id="sections-container">{sections_html}</div>
-<a href="{base_url}" class="start-btn">&#127918; Start Your Own Adventure</a></div>
-</body></html>'''
+def picks_redirect(params):
+    """Old /picks?trainer=..&section=.. links now open the picks screen in the main app."""
+    trainer = params.get("trainer", [""])[0]
+    section = params.get("section", [""])[0]
+    return f"{FRONTEND_URL}/?picks={quote(trainer)}&section={quote(section)}"
 
 # ============================================================
 # MAIN REQUEST HANDLER
@@ -2212,6 +1791,7 @@ GET_ACTIONS = {
     "getJourneyWheelData": get_journey_wheel_data,
     "getElite4WheelData": get_elite4_wheel_data,
     "getBonusWheelData": get_bonus_wheel_data,
+    "getAllBonusWheelData": get_all_bonus_wheel_data,
     "get2PlayerPicks": get_2player_picks,
     "getPunishmentData": get_punishment_data,
     "getBossData": get_boss_data,
@@ -2277,6 +1857,12 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def redirect(self, url):
+        self.send_response(302)
+        self.send_header("Location", url)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_HEAD(self):
         self.send_response(200)
         for k, v in CORS_HEADERS.items():
@@ -2295,12 +1881,10 @@ class handler(BaseHTTPRequestHandler):
         action = params.get("action", [""])[0]
 
         if parsed.path == "/friend":
-            html, _ = serve_friend_view_html(params)
-            self.send_html(html)
+            self.redirect(friend_view_redirect(params))
             return
         if parsed.path == "/picks":
-            html, _ = serve_picks_html(params)
-            self.send_html(html)
+            self.redirect(picks_redirect(params))
             return
         if parsed.path == "/journey-image":
             html, _ = serve_journey_image_html(params)
