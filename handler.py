@@ -6,7 +6,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-from supabase import create_client
+from supabase import create_client, ClientOptions
 
 # ============================================================
 # SUPABASE CONNECTION
@@ -14,13 +14,15 @@ from supabase import create_client
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+# Lotto-Locke's tables live in their own schema inside a shared Supabase project
+SUPABASE_SCHEMA = os.environ.get("SUPABASE_SCHEMA", "lottolocke")
 
 _supabase_client = None
 
 def get_db():
     global _supabase_client
     if _supabase_client is None:
-        _supabase_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        _supabase_client = create_client(SUPABASE_URL, SUPABASE_KEY, options=ClientOptions(schema=SUPABASE_SCHEMA))
     return _supabase_client
 
 def db():

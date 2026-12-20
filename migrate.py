@@ -3,15 +3,15 @@ import os
 import re
 import gspread
 from google.oauth2.service_account import Credentials
-from supabase import create_client
+from supabase import create_client, ClientOptions
 
 # ============================================================
 # CONFIG - fill these in
 # ============================================================
 GOOGLE_CREDENTIALS_FILE = r"C:\Users\David278\lotto-locke-api\credentials.json"
 SPREADSHEET_ID = "1wFTVtQRksAue0_O_rwwppnb5bAYIB0F-4k2NC5D_ZkM"
-SUPABASE_URL = "https://ihgpiyvgojghyvcejmqp.supabase.co"        # paste from Supabase dashboard
-SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImloZ3BpeXZnb2pnaHl2Y2VqbXFwIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4MDgxMTcxMywiZXhwIjoyMDk2Mzg3NzEzfQ.ZXE3ujk0K7XgUhCDXN8MqThismYih281cbAdNcFR-jU"    # paste the service_role key
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")    # service_role key - never commit it
 
 # ============================================================
 # CONNECTIONS
@@ -23,7 +23,7 @@ gc = gspread.authorize(creds)
 ss = gc.open_by_key(SPREADSHEET_ID)
 
 print("Connecting to Supabase...")
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+supabase = create_client(SUPABASE_URL, SUPABASE_KEY, options=ClientOptions(schema=os.environ.get("SUPABASE_SCHEMA", "lottolocke")))
 
 def migrate_sheet(sheet_name, table_name, transform_fn, batch_size=100):
     print(f"Migrating {sheet_name} -> {table_name}...")
