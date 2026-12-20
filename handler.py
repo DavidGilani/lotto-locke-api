@@ -245,6 +245,33 @@ def game_prefix(version):
     if version in ("HeartGold", "SoulSilver"): return "hgss:"
     return "frlg:"
 
+# Badge images per boss section (kept in step with BADGE_MAP in the frontend index.html)
+BADGE_MAP = {
+    "Brock": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Boulder_Badge.png", "name": "Boulder Badge"},
+    "Misty": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Cascade_Badge.png", "name": "Cascade Badge"},
+    "Surge": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Thunder_Badge.png", "name": "Thunder Badge"},
+    "Erika": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Rainbow_Badge.png", "name": "Rainbow Badge"},
+    "Koga": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Soul_Badge.png", "name": "Soul Badge"},
+    "Sabrina": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Marsh_Badge.png", "name": "Marsh Badge"},
+    "Blaine": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Volcano_Badge.png", "name": "Volcano Badge"},
+    "Giovanni": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Earth_Badge.png", "name": "Earth Badge"},
+    "Falkner": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Zephyr_Badge.png", "name": "Zephyr Badge"},
+    "Bugsy": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Hive_Badge.png", "name": "Hive Badge"},
+    "Whitney": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Plain_Badge.png", "name": "Plain Badge"},
+    "Morty": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Fog_Badge.png", "name": "Fog Badge"},
+    "Chuck": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Storm_Badge.png", "name": "Storm Badge"},
+    "Jasmine": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Mineral_Badge.png", "name": "Mineral Badge"},
+    "Pryce": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Glacier_Badge.png", "name": "Glacier Badge"},
+    "Clair": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Rising_Badge.png", "name": "Rising Badge"},
+    "Janine": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Soul_Badge.png", "name": "Soul Badge"},
+    "Blue": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Earth_Badge.png", "name": "Earth Badge"},
+    "Indigo Plateau": {"emoji": "\U0001f3c6", "name": "Kanto Champion"},
+    "Post-game": {"emoji": "\u2b50", "name": "Complete!"},
+    "Lance": {"emoji": "\U0001f3c6", "name": "Johto Champion"},
+    "E4Rematch": {"emoji": "\u2b50", "name": "Complete!"},
+    "Red": {"emoji": "\U0001f525", "name": "Defeated Red!"},
+}
+
 def pfx(version, name):
     if not name: return name
     if ":" in name: return name
@@ -438,7 +465,7 @@ def get_journey_wheel_data(params):
         section_pokemon = [r["pokemon"] for r in wheel_result.data]
 
         # Already spun for this section (so we don't offer the same slot twice)
-        spun_result = db().table("journey_results").select("pokemon").eq("trainer", trainer_name).eq("section", section_name).in_("spin_type", ["Mandate", "Exclude"]).execute()
+        spun_result = db().table("journey_results").select("pokemon").eq("trainer", trainer_name).eq("section", pfx(version, section_name)).in_("spin_type", ["Mandate", "Exclude"]).execute()
         spun = set(r["pokemon"] for r in spun_result.data)
 
         # Globally excluded across all sections — must never appear on any future wheel
@@ -711,7 +738,7 @@ def save_fainted_pokemon(body):
 def save_pokemon_evolution(body):
     try:
         trainer = body.get("trainerName", "").strip().lower()
-        route_id = body.get("routeId", "").strip()
+        route_id = pfx(get_trainer_version(trainer), body.get("routeId", "").strip())
         old_name = body.get("oldName", "").strip()
         new_name = body.get("newName", "").strip()
         route_id = pfx(get_trainer_version(trainer), route_id)
@@ -738,7 +765,7 @@ def save_pokemon_trade(body):
 def undo_pokemon_trade(body):
     try:
         trainer = body.get("trainerName", "").strip().lower()
-        route_id = body.get("routeId", "").strip()
+        route_id = pfx(get_trainer_version(trainer), body.get("routeId", "").strip())
         current_name = body.get("currentName", "").strip()
         original_name = body.get("originalName", "").strip()
         db().table("trainer_catches").update({
@@ -1287,11 +1314,10 @@ def get_journey_image_data(params):
         section_names = [s["shortName"] for s in sections]
         punishments_by_section = {}
         for p in pun_data.data:
-            section_spun_raw = p.get("section_spun", "")
+            section_spun_raw = strip(p.get("section_spun", "") or "")
             # strip -fainted- or -extra suffixes to get the base section name
-            import re as _re
-            base_spun = _re.split(r'-(fainted|extra)', section_spun_raw)[0]
-            expires = p.get("expires_after_section", "")
+            base_spun = re.split(r'-(fainted|extra)', section_spun_raw)[0]
+            expires = strip(p.get("expires_after_section", "") or "")
             pun_name = p.get("punishment", "")
             try:
                 spun_idx = section_names.index(base_spun) if base_spun in section_names else -1
@@ -1383,18 +1409,7 @@ var TRAINER={trainer_js};
 var finalCanvas=null;
 var finalFileName='trainer-lotto-locke.png';
 
-var BADGE_MAP={{
-  'Brock':{{'url':'https://archives.bulbagarden.net/media/upload/d/dd/Boulder_Badge.png',name:'Boulder Badge'}},
-  'Misty':{{'url':'https://archives.bulbagarden.net/media/upload/9/9c/Cascade_Badge.png',name:'Cascade Badge'}},
-  'Surge':{{'url':'https://archives.bulbagarden.net/media/upload/a/a6/Thunder_Badge.png',name:'Thunder Badge'}},
-  'Erika':{{'url':'https://archives.bulbagarden.net/media/upload/b/b5/Rainbow_Badge.png',name:'Rainbow Badge'}},
-  'Koga':{{'url':'https://archives.bulbagarden.net/media/upload/7/7d/Soul_Badge.png',name:'Soul Badge'}},
-  'Sabrina':{{'url':'https://archives.bulbagarden.net/media/upload/6/6b/Marsh_Badge.png',name:'Marsh Badge'}},
-  'Blaine':{{'url':'https://archives.bulbagarden.net/media/upload/1/12/Volcano_Badge.png',name:'Volcano Badge'}},
-  'Giovanni':{{'url':'https://archives.bulbagarden.net/media/upload/7/78/Earth_Badge.png',name:'Earth Badge'}},
-  'Indigo Plateau':{{emoji:'\\u{{1F3C6}}',name:'Kanto Champion'}},
-  'Post-game':{{emoji:'\\u2B50',name:'Complete!'}}
-}};
+var BADGE_MAP={json.dumps(BADGE_MAP)};
 
 function apiGet(action,params,callback,errCallback){{
   var qs='?action='+encodeURIComponent(action);
@@ -1954,18 +1969,6 @@ def build_friend_view_html(data, base_url):
     active_punishments = data.get("activePunishments", [])
     evo_map = data.get("evoMap", {})
 
-    BADGE_MAP = {
-        "Brock": {"url": "https://archives.bulbagarden.net/media/upload/d/dd/Boulder_Badge.png", "name": "Boulder Badge"},
-        "Misty": {"url": "https://archives.bulbagarden.net/media/upload/9/9c/Cascade_Badge.png", "name": "Cascade Badge"},
-        "Surge": {"url": "https://archives.bulbagarden.net/media/upload/a/a6/Thunder_Badge.png", "name": "Thunder Badge"},
-        "Erika": {"url": "https://archives.bulbagarden.net/media/upload/b/b5/Rainbow_Badge.png", "name": "Rainbow Badge"},
-        "Koga": {"url": "https://archives.bulbagarden.net/media/upload/7/7d/Soul_Badge.png", "name": "Soul Badge"},
-        "Sabrina": {"url": "https://archives.bulbagarden.net/media/upload/6/6b/Marsh_Badge.png", "name": "Marsh Badge"},
-        "Blaine": {"url": "https://archives.bulbagarden.net/media/upload/1/12/Volcano_Badge.png", "name": "Volcano Badge"},
-        "Giovanni": {"url": "https://archives.bulbagarden.net/media/upload/7/78/Earth_Badge.png", "name": "Earth Badge"},
-        "Indigo Plateau": {"emoji": "\U0001f3c6", "name": "Kanto Champion"},
-        "Post-game": {"emoji": "\u2b50", "name": "Complete!"}
-    }
 
     def pkmn_img(name):
         img = name.lower().replace(" ", "-").replace(".", "").replace("'", "")
