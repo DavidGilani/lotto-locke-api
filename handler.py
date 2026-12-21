@@ -60,8 +60,7 @@ def create_trainer(body):
 
         name = trainer_name.lower()
         display_name = trainer_name
-        valid_versions = ["FireRed", "LeafGreen", "HeartGold", "SoulSilver"]
-        game_version = version if version in valid_versions else "FireRed"
+        game_version = version if version in ALL_VERSIONS else "FireRed"
         mode = "2player" if game_mode == "2player" else "solo"
 
         # Check if trainer already exists
@@ -247,12 +246,19 @@ def save_game_mode(body):
 # SECTION / ENCOUNTER / EVOLUTION DATA
 # ============================================================
 
+HGSS_VERSIONS = ("HeartGold", "SoulSilver")
+BDSP_VERSIONS = ("BrilliantDiamond", "ShiningPearl")
+ALL_VERSIONS = ("FireRed", "LeafGreen") + HGSS_VERSIONS + BDSP_VERSIONS
+
 def version_filter(version):
-    if version in ("HeartGold", "SoulSilver"): return ["BothHGSS", version]
+    """Reference-table version values that apply to this game (shared rows + exclusives)."""
+    if version in HGSS_VERSIONS: return ["BothHGSS", version]
+    if version in BDSP_VERSIONS: return ["BothBDSP", version]
     return ["Both", version]
 
 def game_prefix(version):
-    if version in ("HeartGold", "SoulSilver"): return "hgss:"
+    if version in HGSS_VERSIONS: return "hgss:"
+    if version in BDSP_VERSIONS: return "bdsp:"
     return "frlg:"
 
 # ============================================================
@@ -312,10 +318,16 @@ def cached_rows(table, version=None, section=None):
 def dex_types():
     return {r["name"]: (r.get("type1") or "normal").lower() for r in ref_table("pokedex")}
 
-def evo_family_map():
+def evo_rows(version=None):
+    """Evolution rows that exist in this game. Rows tagged games='BDSP' are Gen 4
+    evolutions (e.g. Magneton -> Magnezone) that FRLG/HGSS can't do."""
+    bdsp = version in BDSP_VERSIONS
+    return [r for r in ref_table("evolutions") if not r.get("games") or (r.get("games") == "BDSP" and bdsp)]
+
+def evo_family_map(version=None):
     """Two-way map: every Pokemon -> the Pokemon it evolves from/into."""
     evo_map = {}
-    for r in ref_table("evolutions"):
+    for r in evo_rows(version):
         base, evolved = r["base"], r["evolved"]
         evo_map.setdefault(base, [])
         evo_map.setdefault(evolved, [])
@@ -350,6 +362,16 @@ BADGE_MAP = {
     "Lance": {"emoji": "\U0001f3c6", "name": "Johto Champion"},
     "E4Rematch": {"emoji": "\u2b50", "name": "Complete!"},
     "Red": {"emoji": "\U0001f525", "name": "Defeated Red!"},
+    # BDSP - Sinnoh
+    "Roark": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Coal_Badge.png", "name": "Coal Badge"},
+    "Gardenia": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Forest_Badge.png", "name": "Forest Badge"},
+    "Maylene": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Cobble_Badge.png", "name": "Cobble Badge"},
+    "Wake": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Fen_Badge.png", "name": "Fen Badge"},
+    "Fantina": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Relic_Badge.png", "name": "Relic Badge"},
+    "Byron": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Mine_Badge.png", "name": "Mine Badge"},
+    "Candice": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Icicle_Badge.png", "name": "Icicle Badge"},
+    "Volkner": {"url": "https://bulbapedia.bulbagarden.net/wiki/Special:FilePath/Beacon_Badge.png", "name": "Beacon Badge"},
+    "Cynthia": {"emoji": "\U0001f3c6", "name": "Sinnoh Champion"},
 }
 
 def pfx(version, name):
@@ -359,7 +381,7 @@ def pfx(version, name):
 
 def strip(val):
     if not val: return val
-    for p in ("frlg:","hgss:","rse:","dpp:","bw:","b2w2:","xy:","oras:","sm:","usum:","swsh:","sv:"):
+    for p in ("frlg:", "hgss:", "bdsp:"):
         if val.startswith(p): return val[len(p):]
     return val
 
@@ -476,16 +498,15 @@ def get_encounter_data(params):
 
 def get_evolution_data(params):
     try:
-        evo_map = evo_family_map()
+        evo_map = evo_family_map(params.get("version", [""])[0])
         return ok(evo_map)
     except Exception as e:
         return err(str(e))
 
 def get_full_evolution_map(params):
     try:
-        result = cached_rows("evolutions")
         next_evo_map = {}
-        for r in result.data:
+        for r in evo_rows(params.get("version", [""])[0]):
             s1 = r["base"]
             s2 = r["evolved"]
             s3 = r.get("stage3", "")
@@ -668,9 +689,12 @@ def get_boss_data(params):
             }
 
         is_hgss = version in ("HeartGold", "SoulSilver")
-        is_multi = section_name in ["Indigo Plateau", "Post-game", "Lance", "E4Rematch"]
+        is_multi = section_name in ["Indigo Plateau", "Post-game", "Lance", "E4Rematch", "Cynthia"]
         if is_multi:
-            if section_name in ("Indigo Plateau", "Lance"):
+            if section_name == "Cynthia":
+                elite_names = ["Aaron", "Bertha", "Flint", "Lucian"]
+                champ_key = "Cynthia"
+            elif section_name in ("Indigo Plateau", "Lance"):
                 elite_names = (["Will", "Koga", "Bruno", "Karen"] if is_hgss else ["Lorelei", "Bruno", "Agatha", "Lance"])
                 champ_key = "Lance" if is_hgss else "Indigo Plateau"
             elif section_name == "E4Rematch":
@@ -1021,7 +1045,7 @@ def get_friend_view_data(params):
             "levelCap": r.get("level_cap", "")
         } for r in sections_result.data]
 
-        evo_map = evo_family_map()
+        evo_map = evo_family_map(version)
 
         enc_result = db().table("master_encounters").select("*").in_("version", version_filter(version)).order("id").execute()
         encounter_data = {}
@@ -1280,7 +1304,7 @@ def get_journey_image_data(params):
 
         # Evolution family map, so a mandate that later evolved (e.g. Machop -> Machoke)
         # still correctly dedupes against its caught entry instead of appearing twice
-        evo_map = evo_family_map()
+        evo_map = evo_family_map(version)
 
         def get_family(pkmn_name):
             family = {pkmn_name: True}
@@ -1386,7 +1410,7 @@ def get_picks_state(params):
         section_name = params.get("section", [""])[0].strip()
 
         # Section may be stored with a game prefix — try all known prefixes
-        possible_sections = [section_name, f"frlg:{section_name}", f"hgss:{section_name}"]
+        possible_sections = [section_name, f"frlg:{section_name}", f"hgss:{section_name}", f"bdsp:{section_name}"]
         result = db().table("journey_results").select("*").eq("trainer", trainer).in_("section", possible_sections).execute()
         picks = sorted(
             [{"spinType": r["spin_type"], "pokemon": r["pokemon"]} for r in result.data if r["spin_type"] in ["Pick1","Pick2","Pick3"]],
