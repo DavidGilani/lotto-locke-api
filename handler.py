@@ -1775,6 +1775,49 @@ def picks_redirect(params):
 # ============================================================
 # MAIN REQUEST HANDLER
 # ============================================================
+# WRITE AUTHORISATION
+# ============================================================
+# Which body field names the trainer whose data a POST action changes.
+_OWNER_FIELD = {
+    "acceptFriendRequest": "recipientName",
+    "declineFriendRequest": "recipientName",
+    "sendFriendRequest": "requesterName",
+    "sendPickNotification": "senderName",
+}
+_OPEN_ACTIONS = {"createTrainer", "loadTrainer", "logImageError"}
+
+def _is_friend_pick(action, body):
+    """A friend (logged in or using a shared picks link) may choose the Mandate /
+    Exclude for a section where the trainer has generated picks."""
+    if action not in ("saveJourneyResult", "deleteJourneyResult"):
+        return False
+    if body.get("spinType") not in ("Mandate", "Exclude"):
+        return False
+    trainer = str(body.get("trainerName", "")).strip().lower()
+    section = str(body.get("sectionName", "")).strip()
+    rows = db().table("journey_results").select("pokemon").eq("trainer", trainer) \
+        .eq("section", pfx(get_trainer_version(trainer), section)) \
+        .in_("spin_type", ["Pick1", "Pick2", "Pick3"]).execute().data
+    if not rows:
+        return False
+    if action == "saveJourneyResult" and body.get("pokemon") not in {r["pokemon"] for r in rows}:
+        return False
+    body.pop("version", None)  # always use the trainer's own game version
+    return True
+
+def authorise_write(action, body):
+    """Returns an error message, or None if the write is allowed."""
+    if action in _OPEN_ACTIONS:
+        return None
+    owner = str(body.get(_OWNER_FIELD.get(action, "trainerName"), "")).strip().lower()
+    actor = str(body.get("actor", "")).strip().lower()
+    if actor and valid_token(actor, body.get("token")) and actor == owner:
+        return None
+    if _is_friend_pick(action, body):
+        return None
+    return "Not allowed - please log in again."
+
+# ============================================================
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -1911,6 +1954,13 @@ class handler(BaseHTTPRequestHandler):
                 body = {}
 
         if action in POST_ACTIONS:
+            try:
+                problem = authorise_write(action, body)
+            except Exception as e:
+                problem = str(e)
+            if problem:
+                self.send_json(err(problem), 403)
+                return
             result = POST_ACTIONS[action](body)
             self.send_json(result)
         else:
