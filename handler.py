@@ -700,6 +700,9 @@ def get_boss_data(params):
             elif section_name == "E4Rematch":
                 elite_names = ["Will Rematch", "Koga Rematch", "Bruno Rematch", "Karen Rematch"]
                 champ_key = "E4Rematch"
+            elif version in BDSP_VERSIONS:
+                elite_names = ["Aaron Rematch", "Bertha Rematch", "Flint Rematch", "Lucian Rematch"]
+                champ_key = "Post-game"
             else:
                 elite_names = ["Lorelei Rematch", "Bruno Rematch", "Agatha Rematch", "Lance Rematch"]
                 champ_key = "Post-game"
